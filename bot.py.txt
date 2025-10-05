@@ -1,0 +1,150 @@
+import aiohttp
+import asyncio
+import pandas as pd
+from datetime import timedelta, datetime
+import urllib.parse
+import schedule
+import time
+import os
+
+# ------------------------------
+# CONFIGURAÇÃO PELO ENV
+# ------------------------------
+appid = 730  # CS2
+
+telegram_token = os.environ.get("TELEGRAM_TOKEN")
+chat_id = os.environ.get("CHAT_ID")
+min_volume = int(os.environ.get("MIN_VOLUME", 50))
+alert_variation = float(os.environ.get("ALERT_VARIATION", 10))
+total_items = int(os.environ.get("TOTAL_ITEMS", 2000))
+check_interval_min = int(os.environ.get("CHECK_INTERVAL", 30))
+max_retries = 3
+
+# ------------------------------
+# FUNÇÕES PRINCIPAIS
+# ------------------------------
+
+async def get_price_history(session, appid, item_name):
+    for attempt in range(max_retries):
+        try:
+            item_name_url = urllib.parse.quote(item_name)
+            url = f"https://steamcommunity.com/market/pricehistory/?country=BR&currency=7&appid={appid}&market_hash_name={item_name_url}"
+            async with session.get(url, timeout=15) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    df = pd.DataFrame(data["prices"], columns=["date", "price", "volume"])
+                    df["date"] = pd.to_datetime(df["date"])
+                    df["price"] = df["price"].astype(float)
+                    df["volume"] = df["volume"].astype(int)
+                    return item_name, df
+        except Exception as e:
+            print(f"❌ Erro ao pegar {item_name} (tentativa {attempt+1}): {e}")
+            await asyncio.sleep(2)
+    return item_name, None
+
+def calc_stats(df):
+    if df is None or df.empty:
+        return None
+    now = df["date"].max()
+    yesterday = now - timedelta(days=1)
+    df_24h = df[df["date"] >= yesterday]
+    if df_24h.empty:
+        return None
+
+    preco_atual = df[df["date"] == now]["price"].mean()
+    preco_ontem = df[df["date"] < yesterday]["price"].iloc[-1] if len(df[df["date"] < yesterday]) > 0 else None
+    menor_preco = df_24h["price"].min()
+    maior_preco = df_24h["price"].max()
+    volume_24h = df_24h["volume"].sum()
+    if volume_24h < min_volume:
+        return None
+
+    variacao = None
+    if preco_atual and preco_ontem:
+        variacao = (preco_atual - preco_ontem) / preco_ontem * 100
+
+    return {
+        "preco_atual": preco_atual,
+        "menor_24h": menor_preco,
+        "maior_24h": maior_preco,
+        "variacao_24h": variacao,
+        "volume_24h": volume_24h
+    }
+
+async def get_items(session, total=total_items):
+    all_items = []
+    for start in range(0, total, 1000):
+        url = f"https://steamcommunity.com/market/search/render/?appid={appid}&norender=1&count=1000&start={start}"
+        for attempt in range(max_retries):
+            try:
+                async with session.get(url, timeout=15) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        items = data.get("results", [])
+                        all_items.extend(items)
+                        print(f"✅ Puxados {len(items)} itens (total até agora: {len(all_items)})")
+                        break
+            except Exception as e:
+                print(f"❌ Erro ao buscar itens (tentativa {attempt+1}): {e}")
+                await asyncio.sleep(2)
+    return all_items
+
+async def send_telegram(message):
+    url = f"https://api.telegram.org/bot{telegram_token}/sendMessage"
+    async with aiohttp.ClientSession() as session:
+        await session.get(url, params={"chat_id": chat_id, "text": message})
+
+async def collect_data():
+    async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"}) as session:
+        items = await get_items(session)
+        tasks = [get_price_history(session, appid, item["hash_name"]) for item in items]
+        resultados = []
+
+        print(f"\n🔍 Coletando históricos de {len(items)} itens em paralelo...\n")
+        for future in asyncio.as_completed(tasks):
+            nome, df = await future
+            stats = calc_stats(df)
+            if stats and stats["variacao_24h"] is not None:
+                resultados.append({
+                    "item": nome,
+                    "preco_atual": stats["preco_atual"],
+                    "menor_24h": stats["menor_24h"],
+                    "maior_24h": stats["maior_24h"],
+                    "variacao_24h": stats["variacao_24h"],
+                    "volume_24h": stats["volume_24h"]
+                })
+
+        df_resultados = pd.DataFrame(resultados)
+        df_resultados.sort_values("variacao_24h", ascending=False, inplace=True)
+
+        # CSV com timestamp
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"steam_itens_variacao_{timestamp}.csv"
+        df_resultados.to_csv(filename, index=False, encoding="utf-8-sig")
+        print(f"\n💾 Resultados salvos em '{filename}'")
+
+        # 🔹 Top 5 alertas Telegram
+        top5 = df_resultados.head(5)
+        for _, row in top5.iterrows():
+            if row["variacao_24h"] >= alert_variation:
+                message = (f"🔥 {row['item']}\n"
+                           f"Variação 24h: {row['variacao_24h']:.2f}%\n"
+                           f"Preço atual: {row['preco_atual']:.2f}\n"
+                           f"Min/Max 24h: {row['menor_24h']:.2f}/{row['maior_24h']:.2f}\n"
+                           f"Volume 24h: {row['volume_24h']}")
+                await send_telegram(message)
+
+# ------------------------------
+# AGENDAMENTO
+# ------------------------------
+
+def job():
+    print(f"\n⏰ Iniciando coleta: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    asyncio.run(collect_data())
+
+schedule.every(check_interval_min).minutes.do(job)
+print(f"📅 Bot ativo, rodando a cada {check_interval_min} minutos...\n")
+
+while True:
+    schedule.run_pending()
+    time.sleep(30)
